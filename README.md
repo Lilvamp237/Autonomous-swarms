@@ -103,18 +103,34 @@ These values are currently hardcoded in `runner.py` and `src/simulation/runner.p
 
 ## How To Run
 
-Run from the repository root:
+Run from the repository root.
+
+**1. Generate the demand scenarios** (Poisson arrivals, 70% straight / 15% left / 15% right):
 
 ```bash
-python runner.py
+python scripts/generate_routes.py          # demand_low / medium / high = 200 / 400 / 600 veh/h per approach
 ```
 
-What this does:
+**2. One run** (headless and reproducible; the same seed always gives the same result):
 
-- Starts SUMO in GUI mode using `data/simulation.sumocfg`
-- Simulates until no expected vehicles remain
-- Logs per-tick telemetry to `data/metrics/simulation_log.csv`
-- Writes vehicle interaction edges to Neo4j
+```bash
+python runner.py --controller svo-prosocial --demand high --seed 3
+python runner.py --controller svo-mixed --gui --memory neo4j   # watch it in sumo-gui with Neo4j memory
+```
+
+Controllers: `sumo-default` (SUMO's own right-of-way, no SVO), `svo-selfish` (phi = 0),
+`svo-prosocial` (phi = pi/4), `svo-mixed` (phi drawn from {0, pi/4, pi/2} per vehicle).
+
+**3. The full experiment grid** (controllers x demands x seeds, in parallel; restartable):
+
+```bash
+python scripts/run_experiments.py                          # 4 x 3 x 20 seeds
+python scripts/run_experiments.py --seeds 3 --duration 300 --out-dir results/pilot
+```
+
+Each run writes `results/raw/<controller>__<demand>__s<seed>/` with `config.json`, `ticks.csv`
+(one row per simulated second), SUMO's `tripinfo.xml`, `ssm.xml` (TTC / DRAC / PET) and
+`collisions.xml`, plus `summary.json`. All summaries are collected into `results/summary.csv`.
 
 ## Data Outputs
 

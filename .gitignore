@@ -40,3 +40,7 @@ src/metrics/*.csv
 Thumbs.db
 .vscode/
 .idea/
+# =========================
+# Experiment outputs (regenerate with scripts/run_experiments.py)
+# =========================
+results/

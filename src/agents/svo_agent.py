@@ -12,6 +12,9 @@ Depends: irl_estimator.py must be in the same directory
 import numpy as np
 from .irl_estimator import estimate_phi_irl
 
+# Per-call logging; set to False for batch experiments (one call per vehicle pair per step)
+VERBOSE = True
+
 
 class SVOAgent:
     """
@@ -43,7 +46,8 @@ class SVOAgent:
         # Default to π/4 if no phi is given — agent starts as balanced
         self.phi = phi if phi is not None else (np.pi / 4)
 
-        print(f"[SVOAgent] '{self.vehicle_id}' initialised | phi={np.degrees(self.phi):.1f}°")
+        if VERBOSE:
+            print(f"[SVOAgent] '{self.vehicle_id}' initialised | phi={np.degrees(self.phi):.1f}°")
 
     def compute_utility(
         self,
@@ -173,7 +177,8 @@ class SVOAgent:
             "equilibrium_type": eq_type
         }
 
-        print(f"[NashSolver] A yields={a_yields} | B yields={b_yields} | {eq_type}")
+        if VERBOSE:
+            print(f"[NashSolver] A yields={a_yields} | B yields={b_yields} | {eq_type}")
 
         return result
 

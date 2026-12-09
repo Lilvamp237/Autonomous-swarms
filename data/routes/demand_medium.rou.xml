@@ -1,0 +1,15 @@
+<routes>
+    <vType id="swarm_car" accel="2.6" decel="4.5" sigma="0.5" length="5" minGap="2.5" maxSpeed="13.89" color="1,0,0"/>
+    <flow id="N_s" type="swarm_car" begin="0" end="600.0" from="-E0" to="E2" period="exp(0.077778)" departLane="best" departSpeed="max"/>
+    <flow id="N_l" type="swarm_car" begin="0" end="600.0" from="-E0" to="E1" period="exp(0.016667)" departLane="best" departSpeed="max"/>
+    <flow id="N_r" type="swarm_car" begin="0" end="600.0" from="-E0" to="E3" period="exp(0.016667)" departLane="best" departSpeed="max"/>
+    <flow id="E_s" type="swarm_car" begin="0" end="600.0" from="-E1" to="E3" period="exp(0.077778)" departLane="best" departSpeed="max"/>
+    <flow id="E_l" type="swarm_car" begin="0" end="600.0" from="-E1" to="E2" period="exp(0.016667)" departLane="best" departSpeed="max"/>
+    <flow id="E_r" type="swarm_car" begin="0" end="600.0" from="-E1" to="E0" period="exp(0.016667)" departLane="best" departSpeed="max"/>
+    <flow id="S_s" type="swarm_car" begin="0" end="600.0" from="-E2" to="E0" period="exp(0.077778)" departLane="best" departSpeed="max"/>
+    <flow id="S_l" type="swarm_car" begin="0" end="600.0" from="-E2" to="E3" period="exp(0.016667)" departLane="best" departSpeed="max"/>
+    <flow id="S_r" type="swarm_car" begin="0" end="600.0" from="-E2" to="E1" period="exp(0.016667)" departLane="best" departSpeed="max"/>
+    <flow id="W_s" type="swarm_car" begin="0" end="600.0" from="-E3" to="E1" period="exp(0.077778)" departLane="best" departSpeed="max"/>
+    <flow id="W_l" type="swarm_car" begin="0" end="600.0" from="-E3" to="E0" period="exp(0.016667)" departLane="best" departSpeed="max"/>
+    <flow id="W_r" type="swarm_car" begin="0" end="600.0" from="-E3" to="E2" period="exp(0.016667)" departLane="best" departSpeed="max"/>
+</routes>

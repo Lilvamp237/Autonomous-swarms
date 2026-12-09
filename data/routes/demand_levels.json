@@ -1,0 +1,15 @@
+{
+  "levels_veh_per_h_per_approach": {
+    "low": 200,
+    "medium": 400,
+    "high": 600
+  },
+  "turn_shares": {
+    "s": 0.7,
+    "l": 0.15,
+    "r": 0.15
+  },
+  "approach_weights": {},
+  "demand_end_s": 600.0,
+  "arrival_process": "Poisson (exponential inter-arrival, SUMO period=exp())"
+}
