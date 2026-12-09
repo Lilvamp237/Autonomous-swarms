@@ -1,8 +1,9 @@
 {
   "levels_veh_per_h_per_approach": {
-    "low": 200,
-    "medium": 400,
-    "high": 600
+    "low": 200.0,
+    "medium": 400.0,
+    "high": 600.0,
+    "saturated": 900.0
   },
   "turn_shares": {
     "s": 0.7,

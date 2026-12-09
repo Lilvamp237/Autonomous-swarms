@@ -46,8 +46,9 @@ def collect(raw_dir, out_csv):
                 rows.append(json.load(f))
     if not rows:
         return 0
+    fieldnames = list(dict.fromkeys(k for row in rows for k in row))  # union, first-seen order
     with open(out_csv, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
     return len(rows)
@@ -55,7 +56,7 @@ def collect(raw_dir, out_csv):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--controllers", nargs="+", default=list(CONTROLLERS), choices=CONTROLLERS)
+    p.add_argument("--controllers", nargs="+", default=[c for c in CONTROLLERS if c != "svo-altruistic"], choices=CONTROLLERS)
     p.add_argument("--demands", nargs="+", default=["low", "medium", "high"])
     p.add_argument("--seeds", type=int, default=20, help="number of seeds (0..N-1)")
     p.add_argument("--first-seed", type=int, default=0)
@@ -64,6 +65,9 @@ def main():
     p.add_argument("--memory", choices=["inmemory", "off"], default="inmemory")
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     p.add_argument("--out-dir", default="results")
+    p.add_argument("--no-irl", action="store_true", help="ablation: no IRL estimate of others' phi")
+    p.add_argument("--no-coordinator", action="store_true", help="ablation: no swarm coordinator")
+    p.add_argument("--oracle-phi", action="store_true", help="agents know others' true phi")
     p.add_argument("--force", action="store_true", help="re-run even if summary.json exists")
     a = p.parse_args()
 
@@ -75,7 +79,8 @@ def main():
             for seed in range(a.first_seed, a.first_seed + a.seeds):
                 cfg = ExperimentConfig(controller=controller, demand=demand, seed=seed,
                                        duration=a.duration, step_length=a.step_length,
-                                       memory=a.memory, out_dir=raw_dir)
+                                       memory=a.memory, out_dir=raw_dir, irl=not a.no_irl,
+                                       coordinator=not a.no_coordinator, oracle_phi=a.oracle_phi)
                 done = os.path.exists(os.path.join(raw_dir, cfg.run_id, "summary.json"))
                 if a.force or not done:
                     configs.append(cfg)

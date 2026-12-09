@@ -50,6 +50,11 @@ class InMemorySocialMemory:
             for t, e in recent[: self.HISTORY_LIMIT]
         ]
 
+    def yield_stats(self, vehicle_id):
+        """(times this vehicle yielded, conflicts it took part in), over its outgoing edges."""
+        edges = self.edges.get(vehicle_id, {}).values()
+        return sum(e["yield_count"] for e in edges), sum(e["interaction_count"] for e in edges)
+
     def forget(self, vehicle_id):
         """Drop a vehicle that has left the network (keeps memory bounded)."""
         self.edges.pop(vehicle_id, None)

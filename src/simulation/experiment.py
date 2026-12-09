@@ -20,6 +20,10 @@ Controllers:
     svo-selfish     SVO agents, every vehicle phi = 0
     svo-prosocial   SVO agents, every vehicle phi = pi/4
     svo-mixed       SVO agents, phi drawn per vehicle from {0, pi/4, pi/2}
+    svo-altruistic  SVO agents, every vehicle phi = pi/2 (shows over-politeness deadlock)
+
+The SVO decision logic itself is in src/simulation/svo_controller.py.
+Ablations: irl=False, coordinator=False, memory="off", oracle_phi=True.
 """
 
 import csv
@@ -39,7 +43,7 @@ import traci.constants as tc  # noqa: E402
 
 from src.agents.inmemory_memory import InMemorySocialMemory  # noqa: E402
 from src.agents import svo_agent  # noqa: E402
-from src.agents.svo_agent import SVOAgent  # noqa: E402
+from src.simulation.svo_controller import SVOIntersectionController  # noqa: E402
 
 svo_agent.VERBOSE = False  # silence per-decision prints during experiments
 
@@ -50,7 +54,7 @@ PHI_SELFISH = 0.0
 PHI_PROSOCIAL = math.pi / 4
 PHI_ALTRUISTIC = math.pi / 2
 
-CONTROLLERS = ("sumo-default", "svo-selfish", "svo-prosocial", "svo-mixed")
+CONTROLLERS = ("sumo-default", "svo-selfish", "svo-prosocial", "svo-mixed", "svo-altruistic")
 
 # Safety thresholds used in summary.json (also written to SUMO's SSM device)
 TTC_CRITICAL_S = 1.5
@@ -71,10 +75,28 @@ class ExperimentConfig:
     gui: bool = False
     out_dir: str = "results/raw"
     route_file: str = ""              # override; default derived from demand
+    # ablation switches (SVO controllers only)
+    irl: bool = True                  # estimate others' phi from their trajectories
+    coordinator: bool = True          # elect a swarm coordinator on deadlock
+    oracle_phi: bool = False          # agents know others' true phi (upper bound)
+
+    @property
+    def variant(self):
+        parts = []
+        if self.memory == "off":
+            parts.append("nomem")
+        if not self.irl:
+            parts.append("noirl")
+        if not self.coordinator:
+            parts.append("nocoord")
+        if self.oracle_phi:
+            parts.append("oracle")
+        return "+".join(parts) or "full"
 
     @property
     def run_id(self):
-        return f"{self.controller}__{self.demand}__s{self.seed}"
+        v = "" if self.variant == "full" or self.controller == "sumo-default" else f"[{self.variant}]"
+        return f"{self.controller}{v}__{self.demand}__s{self.seed}"
 
 
 def _assign_phi(controller, rng):
@@ -82,6 +104,8 @@ def _assign_phi(controller, rng):
         return PHI_SELFISH
     if controller == "svo-prosocial":
         return PHI_PROSOCIAL
+    if controller == "svo-altruistic":
+        return PHI_ALTRUISTIC
     if controller == "svo-mixed":
         return rng.choice([PHI_SELFISH, PHI_PROSOCIAL, PHI_ALTRUISTIC])
     raise ValueError(controller)
@@ -98,8 +122,11 @@ def _make_memory(kind):
     raise ValueError(kind)
 
 
+NET_FILE = os.path.join(PROJECT_ROOT, "data", "networks", "urban_intersection.net.xml")
+
+
 def _sumo_command(cfg, run_dir, route_file):
-    net = os.path.join(PROJECT_ROOT, "data", "networks", "urban_intersection.net.xml")
+    net = NET_FILE
     return [
         "sumo-gui" if cfg.gui else "sumo",
         "-n", net,
@@ -125,76 +152,6 @@ def _sumo_command(cfg, run_dir, route_file):
 
 
 # --------------------------------------------------------------------------- #
-# SVO controller (current algorithm from runner.py, with the units bug fixed)  #
-# --------------------------------------------------------------------------- #
-class SVOController:
-    def __init__(self, cfg, rng):
-        self.cfg = cfg
-        self.rng = rng
-        self.agents = {}
-        self.memory = _make_memory(cfg.memory)
-        self.decisions = 0
-        self.yields = 0
-
-    def step(self, vehicle_ids):
-        present = set(vehicle_ids)
-        for vid in vehicle_ids:
-            if vid not in self.agents:
-                self.agents[vid] = SVOAgent(vid, phi=_assign_phi(self.cfg.controller, self.rng))
-                traci.vehicle.subscribeContext(
-                    vid, tc.CMD_GET_VEHICLE_VARIABLE, self.cfg.sensor_radius,
-                    [tc.VAR_POSITION, tc.VAR_SPEED])
-        for vid in [v for v in self.agents if v not in present]:
-            del self.agents[vid]
-            if isinstance(self.memory, InMemorySocialMemory):
-                self.memory.forget(vid)
-
-        for ego_id in vehicle_ids:
-            ctx = traci.vehicle.getContextSubscriptionResults(ego_id)
-            if not ctx or ego_id not in ctx:
-                continue
-            ego_pos = ctx[ego_id][tc.VAR_POSITION]
-            ego_speed = ctx[ego_id][tc.VAR_SPEED]
-            ego = self.agents[ego_id]
-            for target_id, data in ctx.items():
-                if target_id == ego_id or target_id not in self.agents:
-                    continue
-                tpos, tspeed = data[tc.VAR_POSITION], data[tc.VAR_SPEED]
-                distance = math.hypot(ego_pos[0] - tpos[0], ego_pos[1] - tpos[1])
-                if distance > self.cfg.sensor_radius:
-                    continue
-                target = self.agents[target_id]
-
-                # Placeholder speed-based rewards (unchanged from runner.py; replaced in phase 2)
-                r_ego_self, r_ego_oth = ego_speed, tspeed * 0.5
-                r_tgt_self, r_tgt_oth = tspeed, ego_speed * 0.5
-                nash = ego.nash_decision(
-                    utility_A_yield=ego.compute_utility(r_ego_self * 0.5, r_ego_oth * 1.5),
-                    utility_A_proceed=ego.compute_utility(r_ego_self, 0.0),
-                    utility_B_yield=target.compute_utility(r_tgt_self * 0.5, r_tgt_oth * 1.5),
-                    utility_B_proceed=target.compute_utility(r_tgt_self, 0.0),
-                )
-                yielded = nash["vehicle_A_yields"]
-                self.decisions += 1
-                self.yields += int(yielded)
-                if yielded:
-                    traci.vehicle.slowDown(ego_id, 5.0, 2.0)
-                else:
-                    traci.vehicle.setSpeed(ego_id, -1.0)
-
-                if self.memory is not None:
-                    self.memory.log_interaction({
-                        "ego_id": ego_id, "target_id": target_id,
-                        "ego_svo_angle": float(ego.phi), "target_svo_angle": float(target.phi),
-                        "distance": round(distance, 4), "yielded": bool(yielded),
-                    })
-
-    def close(self):
-        if self.memory is not None:
-            self.memory.close()
-
-
-# --------------------------------------------------------------------------- #
 # Output parsing                                                               #
 # --------------------------------------------------------------------------- #
 def _float(value):
@@ -214,7 +171,7 @@ def _parse_tripinfo(path):
             if el.get("arrival") in (None, "-1", "-1.00"):
                 unfinished += 1
             else:
-                finished.append({k: float(el.get(k)) for k in ("duration", "timeLoss", "waitingTime")})
+                finished.append({k: float(el.get(k)) for k in ("duration", "timeLoss", "waitingTime", "departDelay")})
             el.clear()
     return finished, unfinished
 
@@ -268,7 +225,12 @@ def run_experiment(cfg: ExperimentConfig) -> dict:
         json.dump({**asdict(cfg), "route_file": route_file}, f, indent=2)
 
     rng = random.Random(cfg.seed)
-    controller = None if cfg.controller == "sumo-default" else SVOController(cfg, rng)
+    controller = None
+    if cfg.controller != "sumo-default":
+        controller = SVOIntersectionController(
+            phi_of=lambda vid: _assign_phi(cfg.controller, rng),
+            net_file=NET_FILE, memory=_make_memory(cfg.memory), use_irl=cfg.irl,
+            use_coordinator=cfg.coordinator, oracle_phi=cfg.oracle_phi, step_length=cfg.step_length)
 
     ticks_per_second = max(1, round(1.0 / cfg.step_length))
     tick_rows = []
@@ -330,7 +292,8 @@ def run_experiment(cfg: ExperimentConfig) -> dict:
     collisions_xml = _count_collisions(os.path.join(run_dir, "collisions.xml"))
 
     summary = {
-        "run_id": cfg.run_id, "controller": cfg.controller, "demand": cfg.demand, "seed": cfg.seed,
+        "run_id": cfg.run_id, "controller": cfg.controller, "variant": cfg.variant,
+        "demand": cfg.demand, "seed": cfg.seed,
         "step_length": cfg.step_length, "duration_s": cfg.duration,
         # efficiency
         "throughput_vehicles": arrived_total,
@@ -338,6 +301,9 @@ def run_experiment(cfg: ExperimentConfig) -> dict:
         "mean_travel_time_s": _mean([t["duration"] for t in trips]),
         "mean_time_loss_s": _mean([t["timeLoss"] for t in trips]),
         "mean_waiting_time_s": _mean([t["waitingTime"] for t in trips]),
+        # delay including time spent waiting to enter the network (queue spill-back)
+        "mean_depart_delay_s": _mean([t["departDelay"] for t in trips]),
+        "mean_total_delay_s": _mean([t["timeLoss"] + t["departDelay"] for t in trips]),
         "unfinished_vehicles": unfinished,
         "in_network_at_end": in_network_at_end,
         "pending_insertion_at_end": pending_at_end,
@@ -352,9 +318,8 @@ def run_experiment(cfg: ExperimentConfig) -> dict:
         # cost
         "wall_time_s": wall,
         "control_time_ms_per_step": 1000.0 * control_time / max(1, step),
-        "decisions": controller.decisions if controller else 0,
-        "yield_ratio": (controller.yields / controller.decisions) if controller and controller.decisions else None,
     }
+    summary.update(controller.summary() if controller else {})
     with open(os.path.join(run_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
     return summary

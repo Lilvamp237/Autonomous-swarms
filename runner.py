@@ -32,12 +32,16 @@ def main():
     p.add_argument("--route-file", default="")
     p.add_argument("--out-dir", default=defaults.out_dir)
     p.add_argument("--gui", action="store_true")
+    p.add_argument("--no-irl", action="store_true", help="ablation: no IRL estimate of others' phi")
+    p.add_argument("--no-coordinator", action="store_true", help="ablation: no swarm coordinator")
+    p.add_argument("--oracle-phi", action="store_true", help="agents know others' true phi")
     a = p.parse_args()
 
     cfg = ExperimentConfig(
         controller=a.controller, demand=a.demand, seed=a.seed, step_length=a.step_length,
         duration=a.duration, sensor_radius=a.sensor_radius, memory=a.memory,
         time_to_teleport=a.time_to_teleport, gui=a.gui, out_dir=a.out_dir, route_file=a.route_file,
+        irl=not a.no_irl, coordinator=not a.no_coordinator, oracle_phi=a.oracle_phi,
     )
     summary = run_experiment(cfg)
     print(json.dumps(summary, indent=2))

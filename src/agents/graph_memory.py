@@ -109,6 +109,16 @@ class SocialMemoryEngine:
                 })
         return history
 
+    def yield_stats(self, vehicle_id):
+        """(times this vehicle yielded, conflicts it took part in), over its outgoing edges."""
+        query = """
+        MATCH (v:Vehicle {id: $vid})-[r:INTERACTED_WITH]->()
+        RETURN coalesce(sum(r.yield_count), 0) AS yields,
+               coalesce(sum(r.interaction_count), 0) AS interactions
+        """
+        record = self.session.run(query, vid=vehicle_id).single()
+        return (record["yields"], record["interactions"]) if record else (0, 0)
+
 #To test only
 if __name__ == "__main__":
     # Neo4j desktop credentials

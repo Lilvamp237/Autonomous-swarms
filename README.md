@@ -119,7 +119,13 @@ python runner.py --controller svo-mixed --gui --memory neo4j   # watch it in sum
 ```
 
 Controllers: `sumo-default` (SUMO's own right-of-way, no SVO), `svo-selfish` (phi = 0),
-`svo-prosocial` (phi = pi/4), `svo-mixed` (phi drawn from {0, pi/4, pi/2} per vehicle).
+`svo-prosocial` (phi = pi/4), `svo-mixed` (phi drawn from {0, pi/4, pi/2} per vehicle),
+`svo-altruistic` (phi = pi/2). The SVO decision logic (conflict detection, the yield/proceed
+game, phi estimation, clearances and the swarm coordinator) is documented at the top of
+`src/simulation/svo_controller.py`.
+
+Ablations: `--no-irl`, `--no-coordinator`, `--memory off`, and `--oracle-phi` (agents know
+each other's true phi; an upper bound for the estimator).
 
 **3. The full experiment grid** (controllers x demands x seeds, in parallel; restartable):
 
