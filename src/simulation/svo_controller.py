@@ -45,6 +45,9 @@ Each simulation step:
    observation), averaged with the social memory term (fraction of completed
    conflicts in which j yielded, scaled to [0, pi/2], weighted by count).
 
+   Fairness: a vehicle stopped for more than max_wait_s reserves the next free
+   slot, i.e. no conflicting vehicle is cleared ahead of it.
+
 5. SWARM COORDINATOR. If every leader in the conflict zone has been stopped
    and yielding for deadlock_time_s while the junction is empty (a deadlock,
    e.g. between over-polite agents), the vehicle with the highest phi_hat is
@@ -95,6 +98,7 @@ class ControllerParams:
     deadlock_time_s: float = 2.0
     deadlock_zone_m: float = 8.0      # a stopped leader this close to the stop line can be deadlocked
     authority_s: float = 30.0
+    max_wait_s: float = 20.0          # starvation guard: after this long stopped, a vehicle reserves the next slot
     wave_max: int = 5
     irl_epsilon: float = 0.1          # noisy-rationality: P(vehicle deviates from its best response)
     irl_observe_every_s: float = 1.0  # at most one observation per vehicle pair per second
@@ -147,7 +151,8 @@ class Stats:
     hesitations: int = 0          # both yielded this step
     deadlocks: int = 0
     revoked: int = 0              # clearances withdrawn because an ETA drifted
-    committed_overlaps: int = 0   # steps where two vehicles that cannot stop any more overlap
+    committed_overlaps: int = 0
+    starvation_overrides: int = 0   # steps where two vehicles that cannot stop any more overlap
     forced_entries: int = 0       # vehicles that entered the junction without clearance
     coordinator_elections: int = 0
     waves: int = 0
@@ -261,7 +266,8 @@ class SVOIntersectionController:
                 s.eta = self._eta(dist, speed)
                 v_arrive = min(self.p.max_speed, math.sqrt(speed * speed + 2 * self.p.accel * dist))
                 s.t_out = s.eta + self._traverse(self.p.clear_length_m, v_arrive)
-                s.committed = speed * speed / (2 * self.p.max_decel) >= dist - self.p.stop_margin_m
+                # cannot stop before the junction any more (a stopped vehicle can always stay stopped)
+                s.committed = speed > 0.1 and speed * speed / (2 * self.p.max_decel) >= dist - self.p.stop_margin_m
                 queues.setdefault(road, []).append(vid)
             elif road.startswith(self.jm.internal_prefix):
                 s = VState("inside", self.move[vid], 0.0, speed, r[tc.VAR_WAITING_TIME])
@@ -375,13 +381,23 @@ class SVOIntersectionController:
         return any(k != i and self.jm.conflict(si.move, states[k].move) and self._overlap(si, states[k])
                    for k in occupiers)
 
-    def _revalidate_clearances(self, states):
+    def _revalidate_clearances(self, states, queues):
         """Re-check clearances every step. Vehicles inside the junction and cleared vehicles
         that can no longer stop are fixed; every other cleared vehicle keeps its clearance
         (in the order clearances were given) only if it does not overlap any of them. So
         when ETAs drift, the vehicle that can still stop is the one that gives way."""
         for v in [v for v in self.cleared if v not in states or states[v].phase != "approach"]:
             del self.cleared[v]
+        # clearances follow lane order: behind a vehicle without clearance, nobody keeps one
+        # (unless it can no longer stop), otherwise it would reserve a slot it cannot use
+        for vids in queues.values():
+            gap_found = False
+            for v in vids:
+                if v not in self.cleared:
+                    gap_found = True
+                elif gap_found and not states[v].committed:
+                    del self.cleared[v]
+                    self.stats.revoked += 1
         kept = [k for k, s in states.items() if s.phase == "inside"]
         committed = [v for v in self.cleared if states[v].committed]
         for v in committed:
@@ -433,7 +449,7 @@ class SVOIntersectionController:
                     self.stats.forced_entries += 1
         self._log_completed_resolutions(states)
 
-        occupiers = self._revalidate_clearances(states)
+        occupiers = self._revalidate_clearances(states, queues)
 
         # candidates: first not-yet-cleared vehicle of each approach lane
         candidates = []
@@ -455,9 +471,20 @@ class SVOIntersectionController:
                 else:
                     self.wave = self._next_wave(leaders, queues, states)
 
-        for i in sorted(candidates, key=lambda v: (states[v].eta, v)):
+        # starvation guard first (longest-waiting first), then everyone else by arrival time
+        starving = sorted((v for v in candidates if states[v].waiting >= self.p.max_wait_s),
+                          key=lambda v: -states[v].waiting)
+        others = sorted((v for v in candidates if v not in starving), key=lambda v: (states[v].eta, v))
+        for i in starving + others:
             si = states[i]
             if self.coordinator is not None and i not in self.wave:
+                continue
+            if i in starving:
+                if not self._blocked(i, states, occupiers):
+                    self.cleared[i] = t
+                    self.ever_cleared.add(i)
+                    self.stats.starvation_overrides += 1
+                occupiers.append(i)   # cleared or not, nothing conflicting may be cleared ahead of it
                 continue
             if self._blocked(i, states, occupiers):
                 continue
@@ -488,8 +515,9 @@ class SVOIntersectionController:
             s = states[v]
             stuck = v not in self.cleared and s.speed < 0.1 and s.dist < self.p.deadlock_zone_m
             self.stopped_for[v] = self.stopped_for.get(v, 0.0) + self.dt if stuck else 0.0
+        # the junction is in use only if something is actually moving through or towards it
         busy = any(s.phase == "inside" for s in states.values()) or \
-            any(v in self.cleared for v, s in states.items() if s.phase == "approach")
+            any(v in self.cleared and s.speed > 0.1 for v, s in states.items() if s.phase == "approach")
         stuck_long = [v for v in candidates if self.stopped_for.get(v, 0) >= self.p.deadlock_time_s]
         if not busy and stuck_long and self.coordinator is None:
             self.stats.deadlocks += 1
@@ -541,6 +569,7 @@ class SVOIntersectionController:
             "deadlocks": s.deadlocks,
             "clearances_revoked": s.revoked,
             "committed_overlaps": s.committed_overlaps,
+            "starvation_overrides": s.starvation_overrides,
             "forced_entries": s.forced_entries,
             "coordinator_elections": s.coordinator_elections,
             "waves": s.waves,
