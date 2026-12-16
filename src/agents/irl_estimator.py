@@ -67,3 +67,54 @@ if __name__ == "__main__":
     phi = estimate_phi_irl(ego_sp, oth_sp, gaps)
     print(f"Estimated phi = {phi:.4f} rad  ({np.degrees(phi):.2f}°)")
     print(f"Behaviour: {'Prosocial' if phi > np.pi / 4 else 'Selfish'}")
+
+class BayesianSVOEstimator:
+    """
+    Inverse reinforcement learning of a vehicle's SVO angle from its observed
+    yield / proceed decisions (paper Eq. 2: phi* = argmax_phi P(actions | phi)).
+
+    Each vehicle has a posterior over a grid of candidate angles, starting
+    uniform. Every time the vehicle is seen taking an action a in a conflict,
+    the observer asks, for every candidate phi, "would a vehicle with this phi
+    have chosen a here?" (the prediction comes from re-solving the same SVO
+    game with that phi). Vehicles are modelled as noisy-rational: they take
+    the predicted action with probability 1 - epsilon. Bayes' rule then gives
+
+        log P(phi | actions) = log P(phi) + sum_t log P(a_t | phi) + const
+
+    The estimate used for decisions is the posterior mean.
+    """
+
+    def __init__(self, grid=None, epsilon=0.1):
+        self.grid = np.asarray(grid if grid is not None else np.linspace(-np.pi / 4, np.pi / 2, 13))
+        self.log_like_match = np.log(1.0 - epsilon)
+        self.log_like_miss = np.log(epsilon)
+        self.log_post = {}
+        self.n_obs = {}
+
+    def update(self, vehicle_id, predicted_actions, observed_action):
+        """predicted_actions[k] is the action a vehicle with phi = grid[k] would take."""
+        match = np.array([a == observed_action for a in predicted_actions])
+        delta = np.where(match, self.log_like_match, self.log_like_miss)
+        self.log_post[vehicle_id] = self.log_post.get(vehicle_id, np.zeros(len(self.grid))) + delta
+        self.n_obs[vehicle_id] = self.n_obs.get(vehicle_id, 0) + 1
+
+    def posterior(self, vehicle_id):
+        lp = self.log_post.get(vehicle_id)
+        if lp is None:
+            return np.full(len(self.grid), 1.0 / len(self.grid))
+        p = np.exp(lp - lp.max())
+        return p / p.sum()
+
+    def mean(self, vehicle_id):
+        """Posterior mean of phi, or None if the vehicle has never been observed."""
+        if vehicle_id not in self.log_post:
+            return None
+        return float(self.posterior(vehicle_id) @ self.grid)
+
+    def observations(self, vehicle_id):
+        return self.n_obs.get(vehicle_id, 0)
+
+    def forget(self, vehicle_id):
+        self.log_post.pop(vehicle_id, None)
+        self.n_obs.pop(vehicle_id, None)

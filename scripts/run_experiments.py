@@ -16,13 +16,19 @@ Output:
     <out-dir>/summary.csv           one row per run
 """
 
-import argparse
-import csv
-import json
 import os
-import sys
-import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+
+# One BLAS thread per worker: each simulation is single-threaded, and N workers each
+# starting a CPU-sized OpenBLAS pool can exhaust memory before any run starts.
+for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+import argparse  # noqa: E402
+import csv  # noqa: E402
+import json  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+from concurrent.futures import ProcessPoolExecutor, as_completed  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT)

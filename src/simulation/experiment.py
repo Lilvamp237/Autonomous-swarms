@@ -204,6 +204,19 @@ def _count_collisions(path):
     return len(pairs)
 
 
+def _code_version():
+    """git commit of the code that produced a run (with '+dirty' if there were local edits)."""
+    import subprocess
+    try:
+        rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=PROJECT_ROOT,
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=PROJECT_ROOT,
+                               capture_output=True, text=True, timeout=10).stdout.strip()
+        return rev + ("+dirty" if dirty else "") if rev else "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
 def _mean(xs):
     return sum(xs) / len(xs) if xs else None
 
@@ -222,7 +235,7 @@ def run_experiment(cfg: ExperimentConfig) -> dict:
     run_dir = os.path.join(cfg.out_dir, cfg.run_id)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "config.json"), "w") as f:
-        json.dump({**asdict(cfg), "route_file": route_file}, f, indent=2)
+        json.dump({**asdict(cfg), "route_file": route_file, "code_version": _code_version()}, f, indent=2)
 
     rng = random.Random(cfg.seed)
     controller = None

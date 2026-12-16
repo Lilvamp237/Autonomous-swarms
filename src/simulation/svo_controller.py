@@ -36,10 +36,14 @@ Each simulation step:
        (P, P)            -> safety tie-break: earlier ETA goes first
        (Y, Y)            -> both hesitate this step and re-negotiate next step
 
-4. SVO ESTIMATION. phi_hat(j) is a weighted average of a neutral prior
-   (pi/4), the social memory (fraction of past conflicts in which j yielded,
-   scaled to [0, pi/2], weighted by the number of conflicts) and the IRL
-   estimate from j's observed speed / gap history (irl_estimator.py).
+4. SVO ESTIMATION (IRL). Every time a pair negotiates, each vehicle's
+   intended action is evidence about its phi. For each candidate angle on a
+   grid over [-pi/4, pi/2] the observer re-solves the same game as a vehicle
+   with that angle would, and updates a Bayesian posterior assuming
+   noisy-rational choices (BayesianSVOEstimator in irl_estimator.py).
+   phi_hat(j) is the posterior mean (neutral prior pi/4 before any
+   observation), averaged with the social memory term (fraction of completed
+   conflicts in which j yielded, scaled to [0, pi/2], weighted by count).
 
 5. SWARM COORDINATOR. If every leader in the conflict zone has been stopped
    and yielding for deadlock_time_s while the junction is empty (a deadlock,
@@ -66,7 +70,7 @@ import sumolib
 import traci
 import traci.constants as tc
 
-from src.agents.irl_estimator import estimate_phi_irl
+from src.agents.irl_estimator import BayesianSVOEstimator
 from src.agents.svo_agent import SVOAgent
 
 PHI_PRIOR = math.pi / 4
@@ -92,9 +96,8 @@ class ControllerParams:
     deadlock_zone_m: float = 8.0      # a stopped leader this close to the stop line can be deadlocked
     authority_s: float = 30.0
     wave_max: int = 5
-    irl_window: int = 20              # number of 1 Hz samples used by the IRL estimator
-    irl_min_samples: int = 5
-    irl_weight: float = 2.0           # weight of the IRL estimate vs. the prior (weight 1)
+    irl_epsilon: float = 0.1          # noisy-rationality: P(vehicle deviates from its best response)
+    irl_observe_every_s: float = 1.0  # at most one observation per vehicle pair per second
 
 
 class JunctionModel:
@@ -144,12 +147,18 @@ class Stats:
     hesitations: int = 0          # both yielded this step
     deadlocks: int = 0
     revoked: int = 0              # clearances withdrawn because an ETA drifted
+    committed_overlaps: int = 0   # steps where two vehicles that cannot stop any more overlap
     forced_entries: int = 0       # vehicles that entered the junction without clearance
     coordinator_elections: int = 0
     waves: int = 0
     phi_abs_error_sum: float = 0.0
     phi_estimates: int = 0
     coordinator_phi_true: list = field(default_factory=list)
+    exit_abs_error: list = field(default_factory=list)     # |IRL posterior mean - true phi| at exit
+    exit_observations: list = field(default_factory=list)
+    irl_observations: int = 0
+    exit_pairs: list = field(default_factory=list)          # (true phi deg, estimated phi deg)
+    irl_informative: int = 0
 
 
 class SVOIntersectionController:
@@ -172,15 +181,14 @@ class SVOIntersectionController:
 
         self.agents = {}          # vid -> SVOAgent (holds the true phi)
         self.move = {}            # vid -> (incoming, outgoing)
-        self.history = {}         # vid -> list of (speed, neighbour mean speed, gap)
-        self.irl_phi = {}         # vid -> latest IRL estimate
+        self.irl = BayesianSVOEstimator(epsilon=self.p.irl_epsilon)
+        self.last_observed = {}   # frozenset pair -> sim time of the last IRL observation
         self.resolved = {}        # frozenset({i, j}) -> (winner, loser)
         self.stopped_for = {}     # candidate vid -> seconds stopped without clearance
         self.cleared = {}         # vid -> time it got clearance to enter (insertion-ordered)
         self.ever_cleared = set()
         self.entered = set()
         self.controlled = set()   # vehicles we currently hold with setSpeed
-        self.last_sample = -1.0
 
         self.coordinator = None
         self.authority_until = 0.0
@@ -192,14 +200,21 @@ class SVOIntersectionController:
         route = traci.vehicle.getRoute(vid)
         self.move[vid] = next(((route[k], route[k + 1]) for k in range(len(route) - 1)
                                if route[k] in self.jm.incoming), None)
-        self.history[vid] = []
         traci.vehicle.subscribe(vid, [tc.VAR_ROAD_ID, tc.VAR_LANEPOSITION, tc.VAR_SPEED,
                                       tc.VAR_WAITING_TIME])
         traci.vehicle.setSpeedMode(vid, SPEED_MODE_CONTROLLER_RIGHT_OF_WAY)
 
     def _unregister(self, vid):
-        for d in (self.agents, self.move, self.history, self.irl_phi, self.stopped_for):
+        if vid in self.agents and self.irl.observations(vid):
+            est = self.irl.mean(vid)
+            self.stats.exit_abs_error.append(abs(est - self.agents[vid].phi))
+            self.stats.exit_pairs.append((round(math.degrees(self.agents[vid].phi)), math.degrees(est)))
+            self.stats.exit_observations.append(self.irl.observations(vid))
+        for d in (self.agents, self.move, self.stopped_for):
             d.pop(vid, None)
+        self.irl.forget(vid)
+        for key in [k for k in self.last_observed if vid in k]:
+            del self.last_observed[key]
         self.controlled.discard(vid)
         self.wave.discard(vid)
         self.cleared.pop(vid, None)
@@ -210,6 +225,10 @@ class SVOIntersectionController:
 
     # ------------------------------------------------------------ perception
     def _eta(self, dist, speed):
+        """Arrival time at the stop line: constant current speed, or accelerating from
+        standstill for (nearly) stopped vehicles. Slowing vehicles therefore look "later",
+        which lets them be cleared into a later slot and merge smoothly; if they then speed
+        up, _revalidate_clearances takes the clearance back while they can still stop."""
         if dist <= 0:
             return 0.0
         if speed > 1.0:
@@ -258,38 +277,19 @@ class SVOIntersectionController:
             leaders.append(vids[0])
         return states, queues, leaders
 
-    def _sample_history(self, states, queues):
-        """1 Hz trajectory samples for the IRL estimator."""
-        zone = [v for v, s in states.items() if s.phase != "exit"]
-        if not zone:
-            return
-        total_speed = sum(states[v].speed for v in zone)
-        gaps = {}
-        for vids in queues.values():
-            for ahead, behind in zip(vids, vids[1:]):
-                gaps[behind] = states[behind].dist - states[ahead].dist
-        for v in zone:
-            others = (total_speed - states[v].speed) / max(1, len(zone) - 1)
-            h = self.history[v]
-            h.append((states[v].speed, others, gaps.get(v, 50.0)))
-            del h[:-self.p.irl_window]
-            if self.use_irl and len(h) >= self.p.irl_min_samples:
-                ego, oth, gap = zip(*h)
-                self.irl_phi[v] = estimate_phi_irl(list(ego), list(oth), list(gap))
-
     # ------------------------------------------------------- SVO estimation
     def phi_hat(self, vid):
         if self.oracle_phi:
             return self.agents[vid].phi
-        num, den = PHI_PRIOR, 1.0
+        # IRL posterior mean (weight 1 + number of observed decisions), else the neutral prior
+        n_irl = self.irl.observations(vid) if self.use_irl else 0
+        num, den = (self.irl.mean(vid) * (1 + n_irl), 1.0 + n_irl) if n_irl else (PHI_PRIOR, 1.0)
+        # social memory: fraction of completed conflicts in which the vehicle yielded
         if self.memory is not None:
             yields, n = self.memory.yield_stats(vid)
             if n:
                 num += (yields / n) * (math.pi / 2) * n
                 den += n
-        if vid in self.irl_phi:
-            num += self.irl_phi[vid] * self.p.irl_weight
-            den += self.p.irl_weight
         est = num / den
         self.stats.phi_abs_error_sum += abs(est - self.agents[vid].phi)
         self.stats.phi_estimates += 1
@@ -331,8 +331,10 @@ class SVOIntersectionController:
         if key in self.resolved:
             return self.resolved[key][0]
         si, sj = states[i], states[j]
-        a_i = self._choose(i, j, self.agents[i].phi, self.phi_hat(j), si, sj)
-        a_j = self._choose(j, i, self.agents[j].phi, self.phi_hat(i), sj, si)
+        phi_hat_i, phi_hat_j = self.phi_hat(i), self.phi_hat(j)
+        a_i = self._choose(i, j, self.agents[i].phi, phi_hat_j, si, sj)
+        a_j = self._choose(j, i, self.agents[j].phi, phi_hat_i, sj, si)
+        self._observe(i, j, a_i, a_j, phi_hat_i, phi_hat_j, states)
         if a_i == "Y" and a_j == "Y":
             self.stats.hesitations += 1
             return None
@@ -346,6 +348,26 @@ class SVOIntersectionController:
         self.stats.pair_decisions += 1
         return winner
 
+    def _observe(self, i, j, a_i, a_j, phi_hat_i, phi_hat_j, states):
+        """IRL update: each vehicle's broadcast intent is evidence about its phi.
+        For every candidate phi, re-solve the game as that vehicle would have
+        (it models the other vehicle with the swarm's estimate) and compare."""
+        if not self.use_irl or self.oracle_phi:
+            return
+        t = traci.simulation.getTime()
+        key = frozenset((i, j))
+        if t - self.last_observed.get(key, -1e9) < self.p.irl_observe_every_s:
+            return
+        self.last_observed[key] = t
+        si, sj = states[i], states[j]
+        for me, other, action, phi_hat_other, s_me, s_o in ((i, j, a_i, phi_hat_j, si, sj),
+                                                             (j, i, a_j, phi_hat_i, sj, si)):
+            predicted = [self._choose(me, other, phi, phi_hat_other, s_me, s_o) for phi in self.irl.grid]
+            self.stats.irl_observations += 1
+            if len(set(predicted)) > 1:   # only these change the posterior
+                self.stats.irl_informative += 1
+            self.irl.update(me, predicted, action)
+
     # ------------------------------------------------------------- clearances
     def _blocked(self, i, states, occupiers):
         """Hard safety constraint: i's occupancy interval overlaps a conflicting occupier."""
@@ -354,16 +376,20 @@ class SVOIntersectionController:
                    for k in occupiers)
 
     def _revalidate_clearances(self, states):
-        """Re-check clearances in the order they were given. A cleared vehicle that can still
-        stop loses its clearance if it now overlaps an earlier-cleared or inside conflicting one
-        (e.g. because its ETA drifted)."""
+        """Re-check clearances every step. Vehicles inside the junction and cleared vehicles
+        that can no longer stop are fixed; every other cleared vehicle keeps its clearance
+        (in the order clearances were given) only if it does not overlap any of them. So
+        when ETAs drift, the vehicle that can still stop is the one that gives way."""
+        for v in [v for v in self.cleared if v not in states or states[v].phase != "approach"]:
+            del self.cleared[v]
         kept = [k for k, s in states.items() if s.phase == "inside"]
-        for v in list(self.cleared):
-            s = states.get(v)
-            if s is None or s.phase != "approach":
-                del self.cleared[v]
-                continue
-            if not s.committed and self._blocked(v, states, kept):
+        committed = [v for v in self.cleared if states[v].committed]
+        for v in committed:
+            if self._blocked(v, states, kept):
+                self.stats.committed_overlaps += 1   # cannot be resolved by braking any more
+            kept.append(v)
+        for v in [v for v in self.cleared if not states[v].committed]:
+            if self._blocked(v, states, kept):
                 del self.cleared[v]
                 self.stats.revoked += 1
                 continue
@@ -400,9 +426,6 @@ class SVOIntersectionController:
                 self.memory.forget(vid)
 
         states, queues, leaders = self._perceive(vehicle_ids)
-        if t - self.last_sample >= 1.0 - 1e-9:
-            self._sample_history(states, queues)
-            self.last_sample = t
         for v, s in states.items():
             if s.phase == "inside" and v not in self.entered:
                 self.entered.add(v)
@@ -517,10 +540,18 @@ class SVOIntersectionController:
             "hesitations": s.hesitations,
             "deadlocks": s.deadlocks,
             "clearances_revoked": s.revoked,
+            "committed_overlaps": s.committed_overlaps,
             "forced_entries": s.forced_entries,
             "coordinator_elections": s.coordinator_elections,
             "waves": s.waves,
             "phi_mae_rad": (s.phi_abs_error_sum / s.phi_estimates) if s.phi_estimates else None,
+            "irl_exit_mae_rad": (sum(s.exit_abs_error) / len(s.exit_abs_error)) if s.exit_abs_error else None,
+            "irl_exit_mean_estimate_deg_by_true": {
+                str(k): round(sum(e for t, e in s.exit_pairs if t == k) / sum(1 for t, _ in s.exit_pairs if t == k), 1)
+                for k in sorted({t for t, _ in s.exit_pairs})},
+            "irl_informative_share": (s.irl_informative / s.irl_observations) if s.irl_observations else None,
+            "irl_mean_observations": (sum(s.exit_observations) / len(s.exit_observations))
+            if s.exit_observations else None,
             "coordinator_mean_true_phi": (sum(s.coordinator_phi_true) / len(s.coordinator_phi_true))
             if s.coordinator_phi_true else None,
         }
